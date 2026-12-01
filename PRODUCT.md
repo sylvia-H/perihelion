@@ -30,7 +30,8 @@ delegated：Vite + TypeScript + three.js，UI 層不用前端框架（原生 DOM
 
 ## Operating Context
 
-- 硬體：Intel i5-8250U、內顯 UHD 620、16GB 記憶體，同時開著 VS Code 與 Chrome，可用記憶體常低於 2GB。
+- 硬體（2026-12-01 更新）：Intel i5-11400H、RTX 3050 Laptop 加 Intel UHD 內顯，同時開著 VS Code 與 Chrome，可用記憶體常低於 2GB。
+- Chrome 必須開著硬體加速：曾經掉進軟體算圖（`chrome://gpu` 的 GL_RENDERER 是 Microsoft Basic Render Driver / WARP），3D 畫面全由 CPU 算，CPU 飆到 80%、風扇大聲。回報效能問題時先確認這一項。
 - 以 `file://` 開啟：沒有系統通知、沒有 service worker；番茄結束靠提示音、分頁標題倒數、分頁圖示。
 - 常在背景分頁：計時必須以時間戳計算，不能靠畫面更新次數。
 - 使用時段多為晚上。

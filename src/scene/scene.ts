@@ -45,6 +45,9 @@ interface Recipe {
   atmo: number;
 }
 /** 行星的配方：類型加三個表面色與大氣色。由待辦的種子挑一個 */
+/** 各類行星的大氣厚度：0 岩石、1 氣態、2 海洋、3 冰。月亮沒有大氣，另外設成 0 */
+const AIR = [0.7, 0.9, 1, 0.8];
+
 const RECIPES: Recipe[] = [
   { type: 0, a: 0x9c4a2e, b: 0xc97b4a, c: 0x5a2e22, atmo: 0xff9d6b },
   { type: 1, a: 0xc9a27a, b: 0x8a5a3c, c: 0xf1dcc0, atmo: 0xffd9a8 },
@@ -667,6 +670,7 @@ export class Scene {
       uB: { value: new THREE.Color(recipe.b) },
       uC: { value: new THREE.Color(recipe.c) },
       uAtmo: { value: atmo },
+      uAir: { value: AIR[recipe.type] ?? 0.8 },
       uType: { value: recipe.type },
       uSeed: { value: (task.seed % 1000) / 37 },
       uSpin: { value: rnd() * TAU },
@@ -681,12 +685,12 @@ export class Scene {
       new THREE.ShaderMaterial({
         vertexShader: G.BODY_VERT,
         fragmentShader: G.ATMO_FRAG,
-        uniforms: { ...shared, uAtmo: u.uAtmo! },
+        uniforms: { ...shared, uAtmo: u.uAtmo!, uAir: u.uAir! },
         side: THREE.BackSide,
         ...ADD,
       }),
     );
-    atmoMesh.scale.setScalar(1.16);
+    atmoMesh.scale.setScalar(1.1);
 
     const ringColor = new THREE.Color(recipe.c).lerp(new THREE.Color(0xf2e6cf), 0.55);
     const ru: Record<string, THREE.IUniform> = {
@@ -842,6 +846,7 @@ export class Scene {
       uB: { value: new THREE.Color(0xe8e2d4) },
       uC: { value: new THREE.Color(0x6e6961) },
       uAtmo: { value: new THREE.Color(0x3a4252) },
+      uAir: { value: 0 },
       uType: { value: 0 },
       uSeed: { value: 3.3 },
       uSpin: { value: 0 },
@@ -1299,8 +1304,10 @@ export class Scene {
   // ── 每一幀 ──────────────────────────────────────────────
 
   private pickInterval(nowMs: number, focusing: boolean): number {
-    const active = this.busy || this.sparks.length > 0 || nowMs - this.pointer.lastMs < 2500 || this.press !== null;
-    if (active) return 60;
+    // 專注時只是滑鼠在動，不必 60fps：自轉很慢，30fps 看不出差別；拖曳或有動畫時才給 60
+    const moving = this.busy || this.sparks.length > 0 || this.press !== null;
+    if (moving) return 60;
+    if (nowMs - this.pointer.lastMs < 2500) return focusing ? 30 : 60;
     if (!document.hasFocus()) return 12;
     return focusing ? 20 : 30;
   }

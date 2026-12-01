@@ -35,6 +35,10 @@ vec3 rotY(vec3 p, float a){
   float s = sin(a);
   return vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
 }
+// 日落的顏色：大氣日間的散射色取補色。藍天配橘紅的黃昏，橘色的天空（火星）配藍色的黃昏
+vec3 twilightTint(vec3 atmo){
+  return pow(atmo.bgr, vec3(1.6));
+}
 vec3 toDisplay(vec3 c){
   // 高光處柔和壓縮，再轉成顯示用的 gamma
   c = c / (1.0 + max(c - 0.85, 0.0) * 0.9);
@@ -46,8 +50,15 @@ export const BODY_VERT = /* glsl */ `
 varying vec3 vObj;
 varying vec3 vN;
 varying vec3 vW;
+varying vec3 vAx;
+varying vec3 vAy;
+varying vec3 vAz;
 void main(){
   vObj = position;
+  // 物件座標的三個軸（世界座標下）：讓片段著色器能把世界方向（光線）換回物件座標
+  vAx = normalize(modelMatrix[0].xyz);
+  vAy = normalize(modelMatrix[1].xyz);
+  vAz = normalize(modelMatrix[2].xyz);
   vN = normalize(mat3(modelMatrix) * normal);
   vec4 w = modelMatrix * vec4(position, 1.0);
   vW = w.xyz;
@@ -55,37 +66,42 @@ void main(){
 }
 `;
 
-/** 行星表面。uType：0 岩石、1 氣態、2 海洋、3 冰 */
-export const PLANET_FRAG = /* glsl */ `
-precision highp float;
+/**
+ * 地表與雲層的雜訊。
+ * uType：0 岩石、1 氣態、2 海洋、3 冰
+ */
+const SURFACE = /* glsl */ `
 uniform vec3 uA;
 uniform vec3 uB;
 uniform vec3 uC;
-uniform vec3 uAtmo;
 uniform float uType;
 uniform float uSeed;
-uniform float uSpin;
-uniform float uTime;
-uniform float uLightMix;
-uniform float uDim;
-uniform float uHover;
 uniform int uOct;
-uniform vec3 uSunDir;
-uniform vec3 uPhaseDir;
-varying vec3 vObj;
-varying vec3 vN;
-varying vec3 vW;
-${NOISE}
-void main(){
-  vec3 N = normalize(vN);
-  vec3 V = normalize(cameraPosition - vW);
-  vec3 L = normalize(mix(uSunDir, uPhaseDir, uLightMix));
-  vec3 p = rotY(normalize(vObj), uSpin);
+
+// 各類行星雲的多寡；氣態行星沒有雲（它的上層風暴在 stormAt）
+float cloudAmt(){
+  return uType < 0.5 ? 0.3 : (uType < 1.5 ? 0.0 : (uType < 2.5 ? 1.0 : 0.4));
+}
+float cloudField(vec3 pp, float amt, int oct){
+  vec3 cp = pp * 3.1 + uSeed * 1.7;
+  float t = 0.52 + (1.0 - amt) * 0.16;
+  return smoothstep(t, t + 0.26, fbm(cp, oct));
+}
+// 氣態行星上層的風暴；p 是已轉動過的位置，t 是雲帶的擾動（surfaceAt 算出來）
+float stormAt(vec3 p, float t){
+  vec3 q = p * 2.2 + uSeed;
+  return smoothstep(0.58, 0.92, fbm(q * vec3(2.0, 6.0, 2.0) + t * 2.0, uOct));
+}
+float gasBandNoise(vec3 p){
+  vec3 q = p * 2.2 + uSeed;
+  return fbm(q * vec3(1.0, 0.35, 1.0) * 1.2, uOct);
+}
+// 地表的反照率；spec 是鏡面反射的遮罩；gasT 只有氣態行星會填
+vec3 surfaceAt(vec3 p, out float spec, out float gasT){
   vec3 q = p * 2.2 + uSeed;
   vec3 alb;
-  float spec = 0.0;
-  float cloud = 0.0;
-
+  spec = 0.0;
+  gasT = 0.0;
   if (uType < 0.5) {
     float n = fbm(q * 1.3, uOct);
     float m = fbm(q * 3.1 + n * 1.5, uOct);
@@ -94,12 +110,11 @@ void main(){
     float ridge = abs(vnoise(q * 4.3) - 0.5) * 2.0;
     alb *= 0.74 + 0.26 * smoothstep(0.0, 0.35, ridge);
   } else if (uType < 1.5) {
-    float t = fbm(q * vec3(1.0, 0.35, 1.0) * 1.2, uOct);
+    float t = gasBandNoise(p);
+    gasT = t;
     float lat = p.y * 5.5 + (t - 0.5) * 2.4 + sin(p.y * 17.0 + uSeed) * 0.15;
     float band = sin(lat * 3.14159) * 0.5 + 0.5;
     alb = mix(uA, uB, band);
-    float storm = fbm(q * vec3(2.0, 6.0, 2.0) + t * 2.0, uOct);
-    alb = mix(alb, uC, smoothstep(0.58, 0.92, storm) * 0.55);
   } else if (uType < 2.5) {
     float n = fbm(q * 1.15, uOct);
     float land = smoothstep(0.5, 0.56, n + (fbm(q * 4.0, 3) - 0.5) * 0.18);
@@ -109,8 +124,6 @@ void main(){
     float ice = smoothstep(0.72, 0.86, abs(p.y) + (n - 0.5) * 0.25);
     alb = mix(alb, vec3(0.9, 0.94, 0.98), ice);
     spec = (1.0 - land) * (1.0 - ice);
-    vec3 cp = rotY(p, uTime * 0.012) * 3.1 + uSeed * 1.7;
-    cloud = smoothstep(0.52, 0.78, fbm(cp, uOct));
   } else {
     float n = fbm(q * 1.6, uOct);
     float crack = 1.0 - smoothstep(0.0, 0.07, abs(vnoise(q * 3.0) - 0.5));
@@ -118,19 +131,89 @@ void main(){
     alb = mix(alb, uC, crack * 0.7);
     spec = 0.3;
   }
+  return alb;
+}
+`;
+
+/**
+ * 行星表面。uAir 是大氣的厚度（0 = 沒有大氣，月亮用）：決定雲、日落色與邊緣的散射光有多明顯。
+ */
+export const PLANET_FRAG = /* glsl */ `
+precision highp float;
+uniform vec3 uAtmo;
+uniform float uAir;
+uniform float uSpin;
+uniform float uTime;
+uniform float uLightMix;
+uniform float uDim;
+uniform float uHover;
+uniform vec3 uSunDir;
+uniform vec3 uPhaseDir;
+varying vec3 vObj;
+varying vec3 vN;
+varying vec3 vW;
+varying vec3 vAx;
+varying vec3 vAy;
+varying vec3 vAz;
+${NOISE}
+${SURFACE}
+void main(){
+  vec3 N = normalize(vN);
+  vec3 V = normalize(cameraPosition - vW);
+  vec3 L = normalize(mix(uSunDir, uPhaseDir, uLightMix));
+  vec3 p = rotY(normalize(vObj), uSpin);
+  float cAmt = cloudAmt();
+  vec3 alb;
+  float spec;
+
+  float gt;
+  alb = surfaceAt(p, spec, gt);
+  // 風暴在固定的雲帶上慢慢漂：和帶狀雲不同步，看得出上層大氣在流動
+  if (uType > 0.5 && uType < 1.5) alb = mix(alb, uC, stormAt(rotY(p, uTime * 0.006), gt) * 0.55);
 
   float d = dot(N, L);
+  vec3 tw = twilightTint(uAtmo);
+
+  // 雲與雲的影子：雲在高處，影子落在朝太陽那一側的地面，太陽越斜偏得越遠
+  float cloud = 0.0;
+  if (cAmt > 0.0 && uAir > 0.0) {
+    float k = min(uAir * 1.4, 1.0);
+    vec3 lt = L - N * d;
+    vec3 ld = vec3(dot(lt, vAx), dot(lt, vAy), dot(lt, vAz));
+    vec3 ps = normalize(p + rotY(ld, uSpin) * 0.05);
+    // 雲層自己慢慢轉，和地表的自轉不同步
+    float cr = uTime * 0.012;
+    cloud = cloudField(rotY(p, cr), cAmt, uOct) * k;
+    float shade = cloudField(rotY(ps, cr), cAmt, max(uOct - 1, 2)) * k;
+    float drop = 1.0 - 0.42 * shade;
+    alb *= drop;
+    spec *= drop;
+  }
+
   // 晨昏線：不是硬邊，有一段薄暮
-  float lit = smoothstep(mix(-0.16, -0.03, uLightMix), mix(0.32, 0.2, uLightMix), d);
-  vec3 col = alb * (lit * 1.1 + mix(0.055, 0.014, uLightMix));
-  col = mix(col, vec3(lit * 1.02 + 0.02), cloud * 0.72);
+  float wrap = uAir * 0.12;
+  float lit = smoothstep(mix(-0.16, -0.03, uLightMix) - wrap, mix(0.32, 0.2, uLightMix) + wrap, d);
+  // 太陽接近地平線時光穿過更厚的大氣，被染成日落色
+  float low = smoothstep(0.45, 0.0, d);
+  vec3 sunCol = mix(vec3(1.0), tw * 1.25, low * uAir * 0.55);
+  vec3 col = alb * sunCol * (lit * 1.1 + mix(0.055, 0.014, uLightMix));
+
+  // 雲比地面高，晨昏線之外的雲還照得到太陽，邊緣染上日落色
+  float litC = smoothstep(-0.24, 0.3, d);
+  float twC = exp(-pow(d / 0.2, 2.0));
+  vec3 cc = mix(vec3(1.0), tw * 1.2, twC * uAir * 0.85) * litC * 1.02 + vec3(0.02);
+  col = mix(col, cc, cloud * 0.72);
+
   vec3 H = normalize(L + V);
   col += spec * pow(max(dot(N, H), 0.0), 56.0) * lit * vec3(1.0, 0.94, 0.84) * 0.9;
 
-  // 大氣邊緣：只有受光的那一側亮
-  float fres = pow(1.0 - max(dot(N, V), 0.0), 3.2);
-  float rimLit = smoothstep(-0.35, 0.35, d);
-  col += uAtmo * fres * (rimLit * 0.85 + 0.035) * (1.0 + uHover * 0.9);
+  // 大氣邊緣的散射光：白天一側是大氣本色，靠近晨昏線的那一段轉成日落色
+  float ndv = max(dot(N, V), 0.0);
+  float limb = pow(1.0 - ndv, 3.2) + pow(1.0 - ndv, 1.7) * 0.14 * smoothstep(-0.2, 0.4, d);
+  float twb = exp(-pow((d - 0.04) / 0.3, 2.0));
+  vec3 rimCol = mix(uAtmo, tw, twb * 0.8);
+  float rimAmt = smoothstep(-0.35, 0.35, d) * 0.85 + twb * 0.2 + 0.035;
+  col += rimCol * limb * rimAmt * (1.0 + uHover * 0.9) * uAir;
 
   col *= mix(1.0, 0.022, uDim);
   gl_FragColor = vec4(toDisplay(col), 1.0);
@@ -141,6 +224,7 @@ void main(){
 export const ATMO_FRAG = /* glsl */ `
 precision highp float;
 uniform vec3 uAtmo;
+uniform float uAir;
 uniform float uLightMix;
 uniform float uDim;
 uniform float uHover;
@@ -148,15 +232,22 @@ uniform vec3 uSunDir;
 uniform vec3 uPhaseDir;
 varying vec3 vN;
 varying vec3 vW;
+${NOISE}
 void main(){
   vec3 N = normalize(vN);
   vec3 V = normalize(cameraPosition - vW);
   vec3 L = normalize(mix(uSunDir, uPhaseDir, uLightMix));
-  float g = smoothstep(0.0, 0.5, -dot(N, V));
-  g = pow(g, 1.8);
-  float sun = smoothstep(-0.45, 0.55, dot(N, L));
-  float a = g * (sun * 0.9 + 0.03) * (0.55 + uHover * 0.5) * mix(1.0, 0.08, uDim);
-  gl_FragColor = vec4(uAtmo * a, a);
+  float d = dot(N, L);
+  float h = smoothstep(0.0, 0.5, -dot(N, V));   // 1 貼著行星、0 是大氣的最外緣
+  float fall = pow(h, 3.0);
+  float sun = smoothstep(-0.45, 0.55, d);
+  float twi = exp(-pow((d - 0.02) / 0.26, 2.0));
+  vec3 tw = twilightTint(uAtmo);
+  // 日間是大氣本色，晨昏線附近轉成日落色；越往外越飽和，像大氣越稀、顏色越深
+  vec3 c = mix(uAtmo * mix(0.8, 1.15, sun), tw, twi * 0.55);
+  c = mix(c, c * c * 1.6, (1.0 - h) * 0.6);
+  float a = fall * (sun * 0.9 + twi * 0.3 + 0.03) * (0.55 + uHover * 0.5) * mix(1.0, 0.08, uDim) * uAir;
+  gl_FragColor = vec4(c * a, a);
 }
 `;
 
@@ -330,9 +421,10 @@ void main(){
   float ndv = abs(dot(N, V));
   float fres = pow(1.0 - ndv, 1.6);
   float t = fract(uDir * (atan(vXY.y, vXY.x) - uStart) / 6.2831853);
-  float done = step(t, uProgress);
-  float toTick = abs(fract(t * uTicks + 0.5) - 0.5) / uTicks * 6.2831853;
-  float gap = smoothstep(0.011, 0.017, toTick);
+  float done = 1.0;
+  // 只畫走過的弧，由月亮往身後漸淡（像彗星的尾巴）；沒走的路不畫
+  float behind = uProgress - t;
+  float vis = step(0.0, behind) * (0.07 + 0.93 * exp(-max(behind, 0.0) * 6.0));
   // 離月亮多遠（弧度）；太近的地方不畫，軌道不穿過月亮
   float dm = abs(t - uProgress);
   dm = min(dm, 1.0 - dm) * 6.2831853;
@@ -341,14 +433,14 @@ void main(){
   vec3 tint = mix(vec3(0.78, 0.9, 1.0), vec3(1.0, 0.8, 0.5), done);
   float spec = pow(max(dot(N, normalize(normalize(uLightDir) + V)), 0.0), 90.0);
   float core = pow(ndv, 5.0) * done;
-  float a = (mix(0.035, 0.15, done) + fres * mix(0.3, 0.5, done) + core * 0.28) * gap + spec * 0.8;
+  float a = (mix(0.035, 0.15, done) + fres * mix(0.3, 0.5, done) + core * 0.28) + spec * 0.8;
   vec3 col = tint * (0.9 + fres * 0.5 + core * 0.8) + vec3(spec);
-  a = clamp(a, 0.0, 1.0) * uAlpha * clearMoon;
+  a = clamp(a, 0.0, 1.0) * uAlpha * clearMoon * vis;
   gl_FragColor = vec4(col * a, a);
 }
 `;
 
-/** 原本的細線：一分鐘一段，段與段之間留縫；走過的段比較亮也比較粗 */
+/** 細線：只有月亮身後走過的那一段，越遠越淡 */
 export const MOON_ORBIT_FRAG = /* glsl */ `
 precision highp float;
 uniform float uProgress;
@@ -363,16 +455,17 @@ void main(){
   float r = length(vLocal);
   float aa = fwidth(r);
   float t = fract(uDir * (atan(vLocal.y, vLocal.x) - uStart) / 6.2831853);
-  float done = step(t, uProgress);
+  float done = 1.0;
+  // 只畫走過的弧，由月亮往身後漸淡（像彗星的尾巴）；沒走的路不畫
+  float behind = uProgress - t;
+  float vis = step(0.0, behind) * (0.07 + 0.93 * exp(-max(behind, 0.0) * 6.0));
   // 離月亮多遠（弧度）；太近的地方不畫，軌道不穿過月亮
   float dm = abs(t - uProgress);
   dm = min(dm, 1.0 - dm) * 6.2831853;
   float clearMoon = smoothstep(uMoonGap, uMoonGap * 1.3, dm);
-  float w = mix(0.7, 1.5, done);
+  float w = 1.1;
   float line = 1.0 - smoothstep(aa * w, aa * (w + 1.0), abs(r - 1.0));
-  float arc = abs(fract(t * uTicks + 0.5) - 0.5) / uTicks * 6.2831853 * r;
-  float seg = smoothstep(0.012, 0.012 + fwidth(arc) * 1.5, arc);
-  float a = line * seg * mix(0.3, 1.0, done) * uAlpha * clearMoon;
+  float a = line * vis * uAlpha * clearMoon;
   if (a < 0.004) discard;
   gl_FragColor = vec4(uColor * a, a);
 }
@@ -395,13 +488,16 @@ void main(){
   vec3 V = normalize(cameraPosition - vW);
   float core = pow(abs(dot(N, V)), 3.0);
   float t = fract(uDir * (atan(vXY.y, vXY.x) - uStart) / 6.2831853);
-  float done = step(t, uProgress);
+  float done = 1.0;
+  // 只畫走過的弧，由月亮往身後漸淡（像彗星的尾巴）；沒走的路不畫
+  float behind = uProgress - t;
+  float vis = step(0.0, behind) * (0.07 + 0.93 * exp(-max(behind, 0.0) * 6.0));
   // 離月亮多遠（弧度）；太近的地方不畫，軌道不穿過月亮
   float dm = abs(t - uProgress);
   dm = min(dm, 1.0 - dm) * 6.2831853;
   float clearMoon = smoothstep(uMoonGap, uMoonGap * 1.3, dm);
   vec3 c = mix(vec3(0.5, 0.66, 0.95) * 0.07, vec3(1.0, 0.7, 0.38) * 0.2, done);
-  gl_FragColor = vec4(c * core * uAlpha * uGlow * clearMoon, 1.0);
+  gl_FragColor = vec4(c * core * uAlpha * uGlow * clearMoon * vis, 1.0);
 }
 `;
 
